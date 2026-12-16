@@ -4,16 +4,16 @@ const { Readable } = require('node:stream');
 
 const UPSTREAM_HOST = 'openrouter.ai';
 const PORT = process.env.PORT || 10000;
-const VERSION = '2';
+const VERSION = '3';
 
 // Requests are buffered so a throttled free-tier call can be replayed upstream
 // instead of surfacing a 429 to the client.
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
 const RETRY_STATUSES = new Set([429, 500, 502, 503, 504]);
-const RETRY_BUDGET_MS = Number(process.env.RETRY_BUDGET_MS || 75000);
-const RETRY_MAX_ATTEMPTS = Number(process.env.RETRY_MAX_ATTEMPTS || 12);
+const RETRY_BUDGET_MS = Number(process.env.RETRY_BUDGET_MS || 180000);
+const RETRY_MAX_ATTEMPTS = Number(process.env.RETRY_MAX_ATTEMPTS || 40);
 const RETRY_BASE_MS = Number(process.env.RETRY_BASE_MS || 3500);
-const RETRY_MAX_WAIT_MS = Number(process.env.RETRY_MAX_WAIT_MS || 12000);
+const RETRY_MAX_WAIT_MS = Number(process.env.RETRY_MAX_WAIT_MS || 8000);
 
 const server = http.createServer((req, res) => {
   handle(req, res).catch((err) => {
