@@ -4,6 +4,16 @@ const { Readable } = require('node:stream');
 
 const UPSTREAM_HOST = 'openrouter.ai';
 const PORT = process.env.PORT || 10000;
+const VERSION = '2';
+
+// Requests are buffered so a throttled free-tier call can be replayed upstream
+// instead of surfacing a 429 to the client.
+const MAX_BODY_BYTES = 64 * 1024 * 1024;
+const RETRY_STATUSES = new Set([429, 500, 502, 503, 504]);
+const RETRY_BUDGET_MS = Number(process.env.RETRY_BUDGET_MS || 75000);
+const RETRY_MAX_ATTEMPTS = Number(process.env.RETRY_MAX_ATTEMPTS || 12);
+const RETRY_BASE_MS = Number(process.env.RETRY_BASE_MS || 3500);
+const RETRY_MAX_WAIT_MS = Number(process.env.RETRY_MAX_WAIT_MS || 12000);
 
 const server = http.createServer((req, res) => {
   handle(req, res).catch((err) => {
@@ -16,11 +26,41 @@ const server = http.createServer((req, res) => {
   });
 });
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        reject(new Error('request body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+    req.on('aborted', () => reject(new Error('client aborted')));
+  });
+}
+
+function retryDelayMs(attempt, upstream) {
+  const header = Number(upstream.headers.get('retry-after'));
+  if (Number.isFinite(header) && header > 0) {
+    return Math.min(header * 1000, RETRY_MAX_WAIT_MS);
+  }
+  const backoff = RETRY_BASE_MS * attempt;
+  return Math.min(backoff + Math.floor(Math.random() * 1000), RETRY_MAX_WAIT_MS);
+}
+
 async function handle(req, res) {
   const pathname = req.url.split('?')[0];
   if (pathname === '/' || pathname === '/health' || pathname === '/api/v1/health') {
-    res.writeHead(200, { 'content-type': 'text/plain' });
-    res.end('ok');
+    res.writeHead(200, { 'content-type': 'text/plain', 'cache-control': 'no-store' });
+    res.end(`ok ${VERSION}`);
     return;
   }
 
@@ -38,13 +78,34 @@ async function handle(req, res) {
   headers['host'] = UPSTREAM_HOST;
 
   const hasBody = req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS';
-  const upstream = await fetch(target, {
-    method: req.method,
-    headers,
-    body: hasBody ? Readable.toWeb(req) : undefined,
-    duplex: 'half',
-    redirect: 'manual',
-  });
+  const body = hasBody ? await readBody(req) : undefined;
+
+  let closed = false;
+  res.on('close', () => { closed = true; });
+
+  const startedAt = Date.now();
+  let upstream;
+  for (let attempt = 1; ; attempt += 1) {
+    upstream = await fetch(target, {
+      method: req.method,
+      headers,
+      body,
+      redirect: 'manual',
+    });
+
+    if (!RETRY_STATUSES.has(upstream.status) || attempt >= RETRY_MAX_ATTEMPTS) break;
+
+    const wait = retryDelayMs(attempt, upstream);
+    if (closed || Date.now() - startedAt + wait > RETRY_BUDGET_MS) break;
+
+    try { await upstream.body?.cancel(); } catch (_) { /* ignore */ }
+    console.log(`retry ${attempt} ${req.method} ${pathname} status=${upstream.status} wait=${wait}ms`);
+    await sleep(wait);
+    if (closed) {
+      res.destroy();
+      return;
+    }
+  }
 
   const respHeaders = {};
   for (const [k, v] of upstream.headers.entries()) {
@@ -65,5 +126,5 @@ async function handle(req, res) {
 }
 
 server.listen(PORT, () => {
-  console.log(`openrouter-relay listening on :${PORT}`);
+  console.log(`openrouter-relay v${VERSION} listening on :${PORT}`);
 });
